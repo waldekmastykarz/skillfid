@@ -209,6 +209,25 @@ test('stops admitting new questions when Copilot fails before any job finishes',
   assert.ok(skillCalls < 5);
 });
 
+test('lists every failed job even when they share one error', async () => {
+  const env = await prepare('shared-error');
+  const runner = createFakeRunner();
+  await makeBaseline(env, { runner });
+  const shared = new Error('judge client failed to start');
+  const judgeDown = { ...runner, run: async (workspace, prompt) => {
+    if (prompt.includes('Judge the candidate answer')) throw shared;
+    return runner.run(workspace, prompt);
+  } };
+  const events = [];
+  await assert.rejects(run(env, { runner: judgeDown, options: { concurrency: 2, trialsPerQuestion: 1 }, progress: (event) => events.push(event) }), (error) => {
+    assert.equal(error.code, 'JOBS_FAILED');
+    assert.equal(error.details.failed, 5);
+    assert.deepEqual(error.details.failures.map((failure) => failure.stage), Array(5).fill('judgment'));
+    return true;
+  });
+  assert.equal(events.filter((event) => event.type === 'error' && event.message.startsWith('Job failed:')).length, 5);
+});
+
 test('classifies failing skill trials into failure stages and feeds them to the diagnosis', async () => {
   const env = await prepare('stages');
   const calls = [];

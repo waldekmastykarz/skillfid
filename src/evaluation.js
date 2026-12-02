@@ -372,10 +372,9 @@ function failureTracking(concurrency) {
   return { failures: [], recordedErrors: new WeakSet(), freshJobs: 0, runnerFailures: 0, abortAfter: Math.max(3, concurrency), aborted: false };
 }
 
+// Every failed job is recorded, even when jobs share one Error (for example a cached client startup rejection).
 function recordFailure(ctx, error, { stage, entityId, label }) {
-  const isObject = error !== null && (typeof error === 'object' || typeof error === 'function');
-  if (isObject && ctx.recordedErrors.has(error)) return;
-  if (isObject) ctx.recordedErrors.add(error);
+  if (error !== null && (typeof error === 'object' || typeof error === 'function')) ctx.recordedErrors.add(error);
   const message = error instanceof Error ? error.message : String(error);
   ctx.failures.push({ stage, entityId, label, code: error?.code ?? 'ERROR', message });
   if (error instanceof CopilotSdkRunError) {
@@ -386,7 +385,11 @@ function recordFailure(ctx, error, { stage, entityId, label }) {
 }
 
 function collectFailures(ctx, settled, identities) {
-  settled.forEach((result, index) => { if (result.status === 'rejected') recordFailure(ctx, result.reason, identities[index]); });
+  settled.forEach((result, index) => {
+    const reason = result.reason;
+    const recorded = reason !== null && (typeof reason === 'object' || typeof reason === 'function') && ctx.recordedErrors.has(reason);
+    if (result.status === 'rejected' && !recorded) recordFailure(ctx, reason, identities[index]);
+  });
 }
 
 function assertNoFailures(ctx, settled, unit) {

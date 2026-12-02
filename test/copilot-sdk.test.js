@@ -5,7 +5,7 @@ import { afterEach, test } from 'node:test';
 
 import { approveAll } from '@microsoft/copilot-sdk';
 
-import { CopilotSdkRunner } from '../src/copilot-sdk.js';
+import { CopilotSdkRunError, CopilotSdkRunner } from '../src/copilot-sdk.js';
 
 const root = path.resolve('.work/js-tests/copilot-sdk');
 afterEach(async () => rm(root, { recursive: true, force: true }));
@@ -77,6 +77,15 @@ test('lists configured skills as project skills and formats the runtime version'
   assert.equal(skills[0].source, 'project');
   assert.equal(await runner.version(), 'GitHub Copilot CLI 1.0.80.');
   await runner.close();
+});
+
+test('reports client startup and session creation failures as runner errors', async () => {
+  const workspace = path.join(root, 'workspace');
+  await mkdir(workspace, { recursive: true });
+  const failingSession = new CopilotSdkRunner({}, { createClient: () => ({ async start() {}, async createSession() { throw new Error('session refused'); }, async forceStop() {} }) });
+  await assert.rejects(failingSession.run(workspace, 'Question'), (error) => error instanceof CopilotSdkRunError && /session refused/.test(error.message));
+  const failingStart = new CopilotSdkRunner({}, { createClient: () => ({ async start() { throw new Error('not authenticated'); } }) });
+  await assert.rejects(failingStart.run(workspace, 'Question'), (error) => error instanceof CopilotSdkRunError && /not authenticated/.test(error.message));
 });
 
 test('retries a timed-out SDK session without restarting the client', async () => {
