@@ -77,7 +77,8 @@ a TTY and agent output otherwise. Final results remain the only stdout contract.
 The read-only `operation status` command queries a retained journal and returns
 operation health (`running`, `interrupted`, `failed`, `completed`), per-stage job
 counts, failed and running jobs by human label, throughput, an ETA, and remedies.
-`operation wait` blocks until the next event and `operation recover` frees leases
+`operation wait` blocks until the next event of one operation (the running one, or
+else the most recently active, unless `--operation-id` names it) and `operation recover` frees leases
 held by dead processes. Long-running commands mirror the same state to
 `<work-dir>/progress.json` and `<work-dir>/events.jsonl`, and `--detach` runs them as
 independent processes. Dataset events carry a flat `metrics` object (sections done,
@@ -125,8 +126,11 @@ pending or failed, when its lease expired, or when the owner is a dead process o
 same host. `SIGINT` and `SIGTERM` return claimed jobs to pending and release the
 operation lock before the process exits. A run that meets a live owner waits for it
 with a visible message instead of failing at the end. Each operation also has a lock
-with a heartbeat, so two live processes cannot run it concurrently (exit code 4);
-a dead or silent owner is replaced.
+with a heartbeat, so two live processes cannot run it concurrently (exit code 4).
+On the same host the owner's pid decides liveness, so a late heartbeat never lets a
+second run collide with a live process; status then flags the stale heartbeat. An
+owner on another host is replaced once its heartbeat is silent for a lease. Failed
+heartbeat writes are reported as warnings in `events.jsonl`.
 
 ## Configuration
 

@@ -165,7 +165,7 @@ Report options:
 
 Operation options:
   --work-dir <dir>          Work directory of the run (required)
-  --operation-id <id>       Operation to inspect (default: the newest unfinished one)
+  --operation-id <id>       Operation to inspect (status: all; wait: the running one, else the latest)
   --jobs                    status: also list running jobs
   --watch                   status: refresh until the operation is no longer running
   --interval <seconds>      status --watch refresh interval (default: 5)
@@ -176,7 +176,7 @@ Prerequisites:
 
 Long runs (for agents and scripts):
   Start with --detach --json to get {operationId, pid, workDir, logPath, statusCommand, waitCommand} at once.
-  Then call 'operation wait --work-dir <dir> --json' repeatedly: it returns on completion, the first failed job,
+  Then call the returned waitCommand ('operation wait --work-dir <dir> --operation-id <id> --json') repeatedly: it returns on completion, the first failed job,
   an interrupted run, or after --timeout seconds with event "timeout". <work-dir>/progress.json always holds the
   latest snapshot (stage mix, counts, failures, ETA) and <work-dir>/events.jsonl the notable events. A failed or
   stopped run keeps everything it finished: re-run the same command (the default --resume) to continue.
@@ -538,7 +538,7 @@ async function detachCommand(argv, globals) {
   const started = {
     status: 'started', pid: child.pid, operationId: operationId ?? null, workDir, logPath, resultPath, progressPath,
     statusCommand: `skillfid operation status --work-dir ${dir} --json`,
-    waitCommand: `skillfid operation wait --work-dir ${dir} --json`,
+    waitCommand: `skillfid operation wait --work-dir ${dir}${operationId ? ` --operation-id ${shellArgument(operationId)}` : ''} --json`,
   };
   output(started, globals.json, `Started in the background (pid ${child.pid}).\nProgress: ${displayPath(progressPath)}\nLog: ${displayPath(logPath)}\nCheck: ${started.statusCommand}\nWait:  ${started.waitCommand}`);
 }

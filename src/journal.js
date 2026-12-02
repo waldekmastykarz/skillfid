@@ -32,6 +32,11 @@ export function isProcessAlive(pid) {
   catch (error) { return error.code === 'EPERM'; }
 }
 
+// Turns heartbeat write failures into a progress warning, which lands in events.jsonl for detached runs.
+export function heartbeatWarning(progress, workflow) {
+  return (error) => progress?.({ type: 'warning', workflow, message: `Could not update the operation heartbeat: ${error?.message ?? error}` });
+}
+
 // Releases every job this process still owns so a later run can take over immediately. Safe to call from signal handlers.
 export function releaseAllJournals() {
   for (const journal of openJournals) {
@@ -145,8 +150,9 @@ export class OperationJournal {
     return operation;
   }
 
-  // Claims the operation so a second run cannot race this one; a dead or silent owner is replaced.
-  acquireOperationLock(id) {
+  // Claims the operation so a second run cannot race this one; a dead owner, or a silent one on another host, is replaced.
+  // onHeartbeatError hears about failed heartbeat writes (once per failure streak) so a stalled heartbeat is diagnosable.
+  acquireOperationLock(id, { onHeartbeatError } = {}) {
     const now = this.clock();
     this.database.exec('BEGIN IMMEDIATE');
     try {
@@ -165,16 +171,30 @@ export class OperationJournal {
       throw error;
     }
     this.lockedOperations.add(id);
+    let failing = false;
     const timer = setInterval(() => {
-      try { this.database.prepare('UPDATE operations SET lock_heartbeat_at = ? WHERE operation_id = ? AND lock_pid = ? AND lock_host = ?').run(this.clock(), id, process.pid, HOST); } catch { /* closed */ }
+      try {
+        this.database.prepare('UPDATE operations SET lock_heartbeat_at = ? WHERE operation_id = ? AND lock_pid = ? AND lock_host = ?').run(this.clock(), id, process.pid, HOST);
+        failing = false;
+      } catch (error) {
+        if (!failing) { try { onHeartbeatError?.(error); } catch { /* reporting is best effort */ } }
+        failing = true;
+      }
     }, Math.max(10, Math.floor(this.leaseMs / 3)));
     timer.unref();
     this.timers.add(timer);
   }
 
+  // A same-host owner is alive exactly when its process is: a late heartbeat must not let a second run collide with it.
+  // Owners on other hosts can only be judged by their heartbeat.
   #lockAlive(owner) {
-    if (this.clock() - owner.heartbeatAt >= this.leaseMs) return false;
-    return owner.host === HOST ? isProcessAlive(owner.pid) : true;
+    if (owner.host === HOST) return isProcessAlive(owner.pid);
+    return this.clock() - owner.heartbeatAt < this.leaseMs;
+  }
+
+  // True when a live owner has not refreshed its heartbeat within the lease, for example because heartbeat writes fail.
+  isHeartbeatStale(operation) {
+    return Boolean(operation.lockPid) && this.clock() - (operation.lockHeartbeatAt ?? 0) >= this.leaseMs;
   }
 
   getOperation(id) {

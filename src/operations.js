@@ -34,6 +34,8 @@ export function describeOperation(journal, operation, { jobs: includeJobs = fals
   const failedJobs = jobs.filter((job) => job.status === 'failed').map((job) => ({ label: job.label ?? job.entityId, stage: job.stage, attempts: job.attempts, error: job.error, ...(job.details ? { details: job.details } : {}) }));
   const runningJobs = jobs.filter((job) => job.status === 'running').map((job) => ({ label: job.label ?? job.entityId, stage: job.stage, attempts: job.attempts, ownerPid: job.ownerPid, leaseExpiresInSeconds: Math.round(((job.leaseExpiresAt ?? now) - now) / 1000), stale: journal.isJobStale(job) }));
   const remedies = [];
+  const heartbeatAgeMs = operation.lockPid ? now - (operation.lockHeartbeatAt ?? 0) : undefined;
+  if (health === 'running' && journal.isHeartbeatStale(operation)) remedies.push(`The owning process (pid ${operation.lockPid}) is alive but has not updated its heartbeat for ${Math.round(heartbeatAgeMs / 1000)}s. Keep waiting; if it never progresses, stop that process and re-run the same command.`);
   if (health === 'interrupted') remedies.push(`The run is not active (${counts.completed} jobs are saved). Re-run the same command to continue.`);
   if (health === 'failed') remedies.push(`The last run ended with an error${operation.error ? `: ${firstLine(operation.error)}` : ''}. Re-run the same command to retry; finished work is reused.`);
   if (stale.length) remedies.push(`${stale.length} job${stale.length === 1 ? '' : 's'} hold leases from a stopped process. The next run takes them over; \`skillfid operation recover\` frees them now.`);
@@ -56,7 +58,7 @@ export function describeOperation(journal, operation, { jobs: includeJobs = fals
     reusedJobs: jobs.filter((job) => job.reusedFrom).length,
     throughputPerMinute: Number(throughputPerMinute.toFixed(2)),
     ...(etaSeconds === undefined ? {} : { etaSeconds }),
-    lock: operation.lockPid ? { pid: operation.lockPid, host: operation.lockHost, heartbeatAt: operation.lockHeartbeatAt } : null,
+    lock: operation.lockPid ? { pid: operation.lockPid, host: operation.lockHost, heartbeatAt: operation.lockHeartbeatAt, heartbeatAgeMs } : null,
     ...(includeFailed ? { failedJobs } : {}),
     ...(includeJobs ? { runningJobs } : {}),
     ...(snapshot ? { progress: { current: snapshot.current, progress: snapshot.progress, metrics: snapshot.metrics, etaSeconds: snapshot.etaSeconds, resumeCommand: snapshot.command } } : {}),
@@ -74,19 +76,25 @@ export async function readOperations({ workDir, operationId, jobs = false, faile
   } finally { journal.close(); }
 }
 
+// Without an explicit ID, follow the running operation, or else the one with the latest job or operation activity.
+// Skipping finished operations would surface an older abandoned run as soon as the current one completes.
 function pickOperation(operations, operationId) {
   if (operationId) return operations.find((operation) => operation.operationId === operationId);
-  return operations.find((operation) => operation.health !== 'completed') ?? operations[0];
+  return operations.find((operation) => operation.health === 'running')
+    ?? operations.reduce((latest, operation) => (operation.lastActivityAt > latest.lastActivityAt ? operation : latest), operations[0]);
 }
 
 // Blocks until the operation finishes, a job fails, the run stops, or the timeout elapses, so callers poll once per event instead of sleeping blind.
 export async function waitForOperation({ workDir, operationId, timeoutSeconds = 120, pollSeconds = 2, sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)), now = () => Date.now() }) {
   const deadline = now() + timeoutSeconds * 1000;
   let baselineFailed;
+  let pinnedId = operationId;
   for (;;) {
-    const { journalPath, operations } = await readOperations({ workDir, operationId, jobs: true });
-    const operation = pickOperation(operations, operationId);
+    const { journalPath, operations } = await readOperations({ workDir, operationId: pinnedId, jobs: true });
+    const operation = pickOperation(operations, pinnedId);
     if (!operation) throw new SkillfidError('No operations found.', { code: 'OPERATION_NOT_FOUND' });
+    // Keep reporting the operation picked first, even after it finishes and another one would be picked.
+    pinnedId = operation.operationId;
     baselineFailed ??= operation.jobs.failed;
     let event;
     if (operation.health === 'completed') event = 'completed';

@@ -15,7 +15,7 @@ import { writeJson } from './files.js';
 import { stableStringify } from './json.js';
 import { buildInventoryPrompt, parseInventoryResponse } from './inventory.js';
 import { auditInventory, ConvergenceError, convergeInventory } from './inventory-passes.js';
-import { operationId, OperationJournal } from './journal.js';
+import { heartbeatWarning, operationId, OperationJournal } from './journal.js';
 import { buildQuestionPrompt, parseQuestionResponse } from './questions.js';
 import { runStructured } from './structured.js';
 
@@ -83,7 +83,7 @@ export async function buildDataset({ corpusPath, outputRoot = 'datasets', workRo
     journal = await OperationJournal.open(journalPath);
     activeOperationId = settings.resume ? journal.findResumableOperation('dataset', operationInputs)?.operationId ?? baseOperationId : `${baseOperationId}_${randomUUID().slice(0, 8)}`;
     journal.startOperation({ operationId: activeOperationId, kind: 'dataset', inputs: operationInputs, cacheScope: settings.resume ? scope : undefined, config: { concurrency: settings.concurrency, timeoutRetries: settings.timeoutRetries, fresh: !settings.resume, maxResidualPasses: settings.maxResidualPasses, maxAuditPasses: settings.maxAuditPasses, sections: sections.length } });
-    journal.acquireOperationLock(activeOperationId);
+    journal.acquireOperationLock(activeOperationId, { onHeartbeatError: heartbeatWarning(progress, 'dataset') });
     progress?.({ type: 'operation', workflow: 'dataset', message: `Dataset operation ${activeOperationId}; concurrency ${settings.concurrency}; journal ${journalPath}`, details: { operationId: activeOperationId, concurrency: settings.concurrency, journalPath, sections: sections.length } });
     const workspace = path.join(runWork, 'generation');
     await mkdir(workspace, { recursive: true });

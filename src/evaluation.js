@@ -10,7 +10,7 @@ import { buildSkillAuditPrompt, parseSkillAudit } from './diagnosis.js';
 import { SkillfidError, UsageError } from './errors.js';
 import { copyDirectory, hashDirectory, readJson, readJsonl, writeJson, writeJsonl } from './files.js';
 import { buildJudgePrompt, parseJudgeResponse } from './judge.js';
-import { operationId, OperationJournal, valueHash } from './journal.js';
+import { heartbeatWarning, operationId, OperationJournal, valueHash } from './journal.js';
 import { buildProbeJudgePrompt, loadProbes, parseProbeJudgment, probeTrialPassed } from './probes.js';
 import { skillPrompt, subjectPrompt } from './prompts.js';
 import { selectQuestions } from './selection.js';
@@ -89,7 +89,7 @@ export async function evaluateDataset({ datasetPath, skillPath, baselineRoot = '
     journal = await OperationJournal.open(journalPath);
     activeOperationId = settings.resume ? journal.findResumableOperation('evaluation', operationInputs)?.operationId ?? baseOperationId : `${baseOperationId}_${randomUUID().slice(0, 8)}`;
     journal.startOperation({ operationId: activeOperationId, kind: 'evaluation', inputs: operationInputs, config: { concurrency: settings.concurrency, timeoutRetries: settings.timeoutRetries, fresh: !settings.resume } });
-    journal.acquireOperationLock(activeOperationId);
+    journal.acquireOperationLock(activeOperationId, { onHeartbeatError: heartbeatWarning(progress, 'evaluation') });
     progress?.({ type: 'operation', workflow: 'evaluation', message: `Evaluation operation ${activeOperationId}; concurrency ${settings.concurrency}; journal ${journalPath}`, details: { operationId: activeOperationId, concurrency: settings.concurrency, journalPath } });
     dashboard.trackCalls = true;
     emit({ progress, dashboard }, { current: 'Starting question evaluations' });
@@ -241,7 +241,7 @@ export async function evaluateBaseline({ datasetPath, outputRoot = 'baselines', 
     journal = await OperationJournal.open(journalPath);
     activeOperationId = settings.resume ? journal.findResumableOperation('baseline', operationInputs)?.operationId ?? baseOperationId : `${baseOperationId}_${randomUUID().slice(0, 8)}`;
     journal.startOperation({ operationId: activeOperationId, kind: 'baseline', inputs: operationInputs, config: { concurrency: settings.concurrency, timeoutRetries: settings.timeoutRetries, fresh: !settings.resume } });
-    journal.acquireOperationLock(activeOperationId);
+    journal.acquireOperationLock(activeOperationId, { onHeartbeatError: heartbeatWarning(progress, 'baseline') });
     progress?.({ type: 'operation', workflow: 'baseline', message: `Baseline operation ${activeOperationId}; concurrency ${settings.concurrency}; journal ${journalPath}`, details: { operationId: activeOperationId, concurrency: settings.concurrency, journalPath } });
     dashboard.trackCalls = true;
     const ctx = { workflow: 'baseline', journal, operationId: activeOperationId, runWork, subjectRunner: baseSubject, judgeRunner: baseJudge, maxAttempts: settings.maxAttempts, progress, dashboard, limiter };

@@ -181,15 +181,24 @@ test('completed jobs are reused across operations that share a cache scope and n
   journal.close();
 });
 
-test('only one live process may run an operation; dead or silent owners are replaced', async () => {
+test('only one live process may run an operation; dead owners and silent remote owners are replaced', async () => {
   let now = 1_000;
   const { journal, id } = await openStarted({ clock: () => now, leaseMs: 100 });
-  const setLock = (pid, heartbeat) => journal.database.prepare('UPDATE operations SET lock_pid = ?, lock_host = ?, lock_heartbeat_at = ? WHERE operation_id = ?').run(pid, os.hostname(), heartbeat, id);
+  const setLock = (pid, heartbeat, host = os.hostname()) => journal.database.prepare('UPDATE operations SET lock_pid = ?, lock_host = ?, lock_heartbeat_at = ? WHERE operation_id = ?').run(pid, host, heartbeat, id);
+  const unfinished = { pending: 1, running: 0, completed: 0, failed: 0 };
   setLock(process.ppid, now);
   assert.throws(() => journal.acquireOperationLock(id), (error) => error.code === 'OPERATION_LOCKED' && error.exitCode === 4 && error.details.pid === process.ppid);
-  assert.equal(journal.operationHealth(journal.getOperation(id), { pending: 1, running: 0, completed: 0, failed: 0 }), 'running');
+  assert.equal(journal.operationHealth(journal.getOperation(id), unfinished), 'running');
+  assert.equal(journal.isHeartbeatStale(journal.getOperation(id)), false);
   now += 500;
-  assert.equal(journal.operationHealth(journal.getOperation(id), { pending: 1, running: 0, completed: 0, failed: 0 }), 'interrupted');
+  // A live same-host owner with a late heartbeat is still running and must not be taken over.
+  assert.equal(journal.operationHealth(journal.getOperation(id), unfinished), 'running');
+  assert.equal(journal.isHeartbeatStale(journal.getOperation(id)), true);
+  assert.throws(() => journal.acquireOperationLock(id), (error) => error.code === 'OPERATION_LOCKED');
+  setLock(process.ppid, now, 'another-host');
+  assert.equal(journal.operationHealth(journal.getOperation(id), unfinished), 'running');
+  now += 500;
+  assert.equal(journal.operationHealth(journal.getOperation(id), unfinished), 'interrupted');
   journal.acquireOperationLock(id);
   assert.equal(journal.getOperation(id).lockPid, process.pid);
   setLock(deadPid(), now);
@@ -209,6 +218,22 @@ test('an operation whose owner died or never started is reported as interrupted 
   assert.equal(journal.operationHealth(journal.getOperation(id), empty), 'interrupted');
   journal.database.prepare('UPDATE operations SET lock_pid = ?, lock_host = ?, lock_heartbeat_at = ? WHERE operation_id = ?').run(deadPid(), os.hostname(), now, id);
   assert.equal(journal.operationHealth(journal.getOperation(id), empty), 'interrupted');
+  journal.close();
+});
+
+test('heartbeat write failures are reported once per failure streak', async () => {
+  const { journal, id } = await openStarted({ leaseMs: 30 });
+  const errors = [];
+  journal.acquireOperationLock(id, { onHeartbeatError: (error) => errors.push(error) });
+  const prepare = journal.database.prepare.bind(journal.database);
+  journal.database.prepare = (sql) => {
+    if (sql.startsWith('UPDATE operations SET lock_heartbeat_at')) throw new Error('database is locked');
+    return prepare(sql);
+  };
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  journal.database.prepare = prepare;
+  assert.equal(errors.length, 1);
+  assert.match(errors[0].message, /database is locked/);
   journal.close();
 });
 
