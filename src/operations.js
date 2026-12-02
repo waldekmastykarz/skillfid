@@ -76,11 +76,12 @@ export async function readOperations({ workDir, operationId, jobs = false, faile
   } finally { journal.close(); }
 }
 
-// Without an explicit ID, follow the running operation, or else the most recently active one (operations are newest first).
+// Without an explicit ID, follow the running operation, or else the one with the latest job or operation activity.
 // Skipping finished operations would surface an older abandoned run as soon as the current one completes.
 function pickOperation(operations, operationId) {
   if (operationId) return operations.find((operation) => operation.operationId === operationId);
-  return operations.find((operation) => operation.health === 'running') ?? operations[0];
+  return operations.find((operation) => operation.health === 'running')
+    ?? operations.reduce((latest, operation) => (operation.lastActivityAt > latest.lastActivityAt ? operation : latest), operations[0]);
 }
 
 // Blocks until the operation finishes, a job fails, the run stops, or the timeout elapses, so callers poll once per event instead of sleeping blind.

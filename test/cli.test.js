@@ -239,6 +239,31 @@ test('operation wait reports the newly completed operation, not an older abandon
   } finally { await rm(workDir, { recursive: true, force: true }); }
 });
 
+test('operation wait falls back to the operation with the latest job activity', async () => {
+  const workDir = '.work/js-tests/cli-wait-job-activity';
+  let now = 1_000;
+  const journal = await OperationJournal.open(`${workDir}/operations.sqlite`, { clock: () => now });
+  const crashed = operationId('dataset', { corpus: 'a' });
+  journal.startOperation({ operationId: crashed, kind: 'dataset', inputs: { corpus: 'a' } });
+  const job = journal.ensureJob({ operationId: crashed, stage: 'section', entityId: 'one', inputs: {} });
+  now = 2_000;
+  const finished = operationId('dataset', { corpus: 'b' });
+  journal.startOperation({ operationId: finished, kind: 'dataset', inputs: { corpus: 'b' } });
+  journal.completeOperation(finished, 'datasets/b');
+  // The earlier operation keeps working after the other one finished, then crashes without cleanup.
+  now = 3_000;
+  journal.claimJob(job.jobId, 'worker');
+  journal.workers.clear();
+  journal.close();
+  try {
+    const result = spawnSync(process.execPath, ['src/cli.js', '--quiet', '--json', 'operation', 'wait', '--work-dir', workDir], { encoding: 'utf8' });
+    assert.equal(result.status, 3);
+    const output = JSON.parse(result.stdout);
+    assert.equal(output.event, 'interrupted');
+    assert.equal(output.operation.operationId, crashed);
+  } finally { await rm(workDir, { recursive: true, force: true }); }
+});
+
 test('operation wait keeps following the operation it picked first', async () => {
   const workDir = '.work/js-tests/cli-wait-pinned';
   const journal = await OperationJournal.open(`${workDir}/operations.sqlite`);
