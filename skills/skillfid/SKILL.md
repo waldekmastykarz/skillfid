@@ -33,9 +33,10 @@ Failures print one JSON line `{"error":{"code","message","remedy","command","det
 | --- | --- | --- |
 | 3 | `SECTIONS_FAILED` | Some sections did not settle. The message names each section by file, heading and line range and writes `<workDir>/failures/<operation>.json`. Re-run the same command; only failed sections repeat. Raise `--max-residual-passes` or lower `--max-section-chars` if they fail again (changing a budget never restarts the build). A section that does not settle is automatically given more passes and then split in half. |
 | 3 | `QUESTIONS_NOT_CONVERGED` | Questions for a section never passed calibration; the source text may be ambiguous. Raise `--max-generation-attempts` or fix the text. |
+| 3 | `JOBS_FAILED` | An `eval baseline` or `eval run` job (for example a Copilot call that kept timing out) failed after its retries; every other job still finished. The message lists the failed jobs. Re-run the same command; only the failed jobs repeat. If timeouts keep recurring, raise `--timeout-retries` or lower `--concurrency`. |
 | 3 | interrupted/failed run | `operation status` shows `interrupted`; re-run the same command (`--resume` is the default). Jobs of a stopped run are taken over immediately; `operation recover` frees them explicitly. |
 | 4 | `OPERATION_LOCKED` | Another live process owns this operation. Use `operation wait` or `operation status`; start an independent run with `--fresh`. |
-| 1 | `RUNNER_UNAVAILABLE` | Copilot calls fail before any section finishes: check Copilot CLI authentication and connectivity, then re-run. |
+| 1 | `RUNNER_UNAVAILABLE` | Copilot calls fail before any section or evaluation job finishes: check Copilot CLI authentication and connectivity, then re-run. |
 | 5 | quality gate | `--fail-under` was not met; results are still written. |
 
 Other tips: run `skillfid operation status --work-dir <dir> --jobs` for failed and running jobs by name; use `--fresh` only to deliberately discard prior reuse; changing the model, judge model, reasoning effort or importance tiers is a different build, everything else resumes.

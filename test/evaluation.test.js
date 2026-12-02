@@ -3,6 +3,7 @@ import { readFile, rm, writeFile } from 'node:fs/promises';
 import { afterEach, test } from 'node:test';
 import path from 'node:path';
 
+import { CopilotSdkRunError } from '../src/copilot-sdk.js';
 import { EXIT_CODES } from '../src/errors.js';
 import { evaluateBaseline, evaluateDataset, EvaluationError, formatScore, summarizeCriterionFailures } from '../src/evaluation.js';
 import { OperationJournal } from '../src/journal.js';
@@ -138,6 +139,74 @@ test('resumes interrupted work from the journal without repeating answers', asyn
   const journal = await OperationJournal.open(path.join(env.base, 'eval-work', 'operations.sqlite'), { readOnly: true });
   assert.equal(journal.listOperations()[0].status, 'completed');
   journal.close();
+});
+
+test('a job that keeps timing out fails alone: the rest finishes, the run ends incomplete, and a re-run retries only that job', async () => {
+  const env = await prepare('hung-job');
+  const calls = [];
+  const runner = createFakeRunner({ calls });
+  await makeBaseline(env, { runner });
+  const hung = { ...runner, run: async (workspace, prompt) => {
+    if (/User question: How long is data kept\?/.test(prompt) && path.basename(workspace) === 'skill') throw new CopilotSdkRunError('Timeout after 600000ms waiting for session.idle');
+    return runner.run(workspace, prompt);
+  } };
+  const events = [];
+  await assert.rejects(run(env, { runner: hung, options: { concurrency: 1, trialsPerQuestion: 1 }, progress: (event) => events.push(event) }), (error) => {
+    assert.ok(error instanceof EvaluationError);
+    assert.equal(error.code, 'JOBS_FAILED');
+    assert.equal(error.exitCode, EXIT_CODES.incomplete);
+    assert.match(error.message, /^1 job failed; 4 of 5 questions and probe trials finished/);
+    assert.match(error.message, /“How long is data kept\?” · trial 1 skill answer\n\s+Timeout after 600000ms waiting for session\.idle/);
+    assert.deepEqual(error.details.failures.map((failure) => [failure.stage, failure.entityId]), [['answer', `${testId('retention')}:0:skill`]]);
+    return true;
+  });
+  assert.ok(events.some((event) => event.type === 'error' && /^Job failed: .*How long is data kept/.test(event.message)));
+  const journal = await OperationJournal.open(path.join(env.base, 'eval-work', 'operations.sqlite'), { readOnly: true });
+  const [operation] = journal.listOperations();
+  assert.deepEqual(journal.listJobs(operation.operationId).filter((job) => job.status !== 'completed').map((job) => [job.stage, job.entityId, job.status]), [['answer', `${testId('retention')}:0:skill`, 'failed']]);
+  journal.close();
+
+  calls.length = 0;
+  const runPath = await run(env, { runner, options: { concurrency: 1, trialsPerQuestion: 1 } });
+  assert.deepEqual(calls.map((call) => [call.role, call.question]), [['subject', 'How long is data kept?'], ['judge', 'How long is data kept?']]);
+  assert.equal((await readJson(path.join(runPath, 'summary.json'))).conditionScores.skill, 1);
+});
+
+test('a baseline keeps answering other questions when one job fails', async () => {
+  const env = await prepare('baseline-hung');
+  const runner = createFakeRunner();
+  const hung = { ...runner, run: async (workspace, prompt) => {
+    if (/User question: How often do keys rotate\?/.test(prompt)) throw new CopilotSdkRunError('Timeout after 600000ms waiting for session.idle');
+    return runner.run(workspace, prompt);
+  } };
+  await assert.rejects(makeBaseline(env, { runner: hung }), (error) => {
+    assert.equal(error.code, 'JOBS_FAILED');
+    assert.equal(error.exitCode, EXIT_CODES.incomplete);
+    assert.match(error.message, /^1 job failed; 4 of 5 question trials finished/);
+    return true;
+  });
+  const calls = [];
+  const healthy = createFakeRunner({ calls });
+  await makeBaseline(env, { runner: healthy });
+  assert.deepEqual(calls.filter((call) => call.role === 'subject').map((call) => call.question), ['How often do keys rotate?']);
+});
+
+test('stops admitting new questions when Copilot fails before any job finishes', async () => {
+  const env = await prepare('runner-down');
+  const runner = createFakeRunner();
+  await makeBaseline(env, { runner });
+  let skillCalls = 0;
+  const down = { ...runner, run: async () => {
+    skillCalls += 1;
+    throw new CopilotSdkRunError('Copilot is not authenticated');
+  } };
+  await assert.rejects(run(env, { runner: down, options: { concurrency: 1, trialsPerQuestion: 1 } }), (error) => {
+    assert.equal(error.code, 'RUNNER_UNAVAILABLE');
+    assert.equal(error.exitCode, EXIT_CODES.failure);
+    assert.ok(error.details.skipped > 0, 'questions after the abort are never started');
+    return true;
+  });
+  assert.ok(skillCalls < 5);
 });
 
 test('classifies failing skill trials into failure stages and feeds them to the diagnosis', async () => {

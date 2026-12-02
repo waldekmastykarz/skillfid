@@ -48,23 +48,23 @@ export class AsyncLimiter {
   }
 }
 
-export async function mapConcurrent(items, limit, task) {
+// Runs every item with bounded concurrency and never rejects: one failure does not stop the others.
+// `stop()` is checked before each new item; items never started settle as `skipped`.
+export async function mapSettled(items, limit, task, { stop = () => false } = {}) {
   if (!Array.isArray(items)) throw new TypeError('Concurrent items must be an array');
   if (!Number.isInteger(limit) || limit < 1) throw new Error('Concurrency must be a positive integer');
   if (typeof task !== 'function') throw new TypeError('Concurrent task must be a function');
-  const results = new Array(items.length);
+  const results = items.map(() => ({ status: 'skipped' }));
   let nextIndex = 0;
-  let failure;
   const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
-    while (!failure && nextIndex < items.length) {
+    while (!stop() && nextIndex < items.length) {
       const index = nextIndex;
       nextIndex += 1;
-      try { results[index] = await task(items[index], index); }
-      catch (error) { failure ??= error; }
+      try { results[index] = { status: 'fulfilled', value: await task(items[index], index) }; }
+      catch (reason) { results[index] = { status: 'rejected', reason }; }
     }
   });
   await Promise.all(workers);
-  if (failure) throw failure;
   return results;
 }
 

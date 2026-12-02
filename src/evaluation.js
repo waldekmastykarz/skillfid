@@ -3,11 +3,11 @@ import { access, mkdir, rm } from 'node:fs/promises';
 import path from 'node:path';
 
 import { assertBaselineCoverage, findCompatibleBaseline, writeBaseline } from './baseline.js';
-import { AsyncLimiter, mapConcurrent } from './concurrency.js';
-import { CopilotSdkRunner } from './copilot-sdk.js';
+import { AsyncLimiter, mapSettled } from './concurrency.js';
+import { CopilotSdkRunError, CopilotSdkRunner } from './copilot-sdk.js';
 import { loadDataset } from './dataset.js';
 import { buildSkillAuditPrompt, parseSkillAudit } from './diagnosis.js';
-import { SkillfidError, UsageError } from './errors.js';
+import { EXIT_CODES, SkillfidError, UsageError } from './errors.js';
 import { copyDirectory, hashDirectory, readJson, readJsonl, writeJson, writeJsonl } from './files.js';
 import { buildJudgePrompt, parseJudgeResponse } from './judge.js';
 import { operationId, OperationJournal, valueHash } from './journal.js';
@@ -95,7 +95,7 @@ export async function evaluateDataset({ datasetPath, skillPath, baselineRoot = '
     emit({ progress, dashboard }, { current: 'Starting question evaluations' });
 
     const ctx = {
-      workflow: 'evaluation', journal, operationId: activeOperationId, runWork, subjectRunner: baseSubject, judgeRunner: baseJudge, maxAttempts: settings.maxAttempts, progress, dashboard, limiter,
+      workflow: 'evaluation', journal, operationId: activeOperationId, runWork, subjectRunner: baseSubject, judgeRunner: baseJudge, maxAttempts: settings.maxAttempts, progress, dashboard, limiter, ...failureTracking(settings.concurrency),
       skill: { source: skillSource, files: skillFiles, textFiles: Object.fromEntries(skillFiles.filter((file) => file.content !== undefined).map((file) => [file.path, file.content])) },
     };
     const baselineByQuestion = groupByTest(baseline.answers);
@@ -140,12 +140,14 @@ export async function evaluateDataset({ datasetPath, skillPath, baselineRoot = '
     };
     const probeRecords = [];
     try {
-      await mapConcurrent(toRun, window, evaluateQuestion);
-      if (probes.length) {
-        const probeUnits = probes.flatMap((probe) => Array.from({ length: settings.trialsPerQuestion }, (_, trial) => ({ probe, trial })));
-        const results = await mapConcurrent(probeUnits, settings.concurrency + 1, ({ probe, trial }) => limiter.run(() => runProbePipeline(ctx, { probe, trial, prompt: skillPrompt(probe.question, settings.skillInvocation, projectSkillName) })));
-        probeRecords.push(...results);
-      }
+      const stop = () => ctx.aborted;
+      const questionResults = await mapSettled(toRun, window, evaluateQuestion, { stop });
+      collectFailures(ctx, questionResults, toRun.map((question) => ({ stage: 'question', entityId: question.testId, label: questionLabel(question) })));
+      const probeUnits = probes.flatMap((probe) => Array.from({ length: settings.trialsPerQuestion }, (_, trial) => ({ probe, trial })));
+      const probeResults = await mapSettled(probeUnits, settings.concurrency + 1, ({ probe, trial }) => limiter.run(() => runProbePipeline(ctx, { probe, trial, prompt: skillPrompt(probe.question, settings.skillInvocation, projectSkillName) })), { stop });
+      collectFailures(ctx, probeResults, probeUnits.map(({ probe, trial }) => ({ stage: 'probe', entityId: `${probe.id}:${trial}`, label: `Probe “${truncate(probe.id, 40)}” · trial ${trial + 1}` })));
+      assertNoFailures(ctx, [...questionResults, ...probeResults], 'questions and probe trials');
+      probeRecords.push(...probeResults.map((result) => result.value));
     } catch (error) {
       progress?.({ type: 'error', workflow: 'evaluation', message: error.message, progress: evaluationProgress(dashboard) });
       throw error;
@@ -244,18 +246,25 @@ export async function evaluateBaseline({ datasetPath, outputRoot = 'baselines', 
     journal.acquireOperationLock(activeOperationId);
     progress?.({ type: 'operation', workflow: 'baseline', message: `Baseline operation ${activeOperationId}; concurrency ${settings.concurrency}; journal ${journalPath}`, details: { operationId: activeOperationId, concurrency: settings.concurrency, journalPath } });
     dashboard.trackCalls = true;
-    const ctx = { workflow: 'baseline', journal, operationId: activeOperationId, runWork, subjectRunner: baseSubject, judgeRunner: baseJudge, maxAttempts: settings.maxAttempts, progress, dashboard, limiter };
+    const ctx = { workflow: 'baseline', journal, operationId: activeOperationId, runWork, subjectRunner: baseSubject, judgeRunner: baseJudge, maxAttempts: settings.maxAttempts, progress, dashboard, limiter, ...failureTracking(settings.concurrency) };
     const evidenceById = new Map(dataset.evidence.map((item) => [item.evidenceId, item]));
     const units = dataset.questions.flatMap((question) => Array.from({ length: settings.trialsPerQuestion }, (_, trial) => ({ question, trial })));
     const completedByQuestion = new Map(dataset.questions.map((question) => [question.testId, 0]));
-    const results = await mapConcurrent(units, settings.concurrency + settings.trialsPerQuestion, async ({ question, trial }) => {
+    const settled = await mapSettled(units, settings.concurrency + settings.trialsPerQuestion, async ({ question, trial }) => {
       const documentIds = [...new Set(question.evidenceIds.map((id) => evidenceById.get(id).documentId))].sort();
       const output = await limiter.run(() => runConditionPipeline(ctx, { question, trial, condition: 'closedBook', prompt: subjectPrompt(question.question), source: documentIds.map((id) => dataset.documents[id]) }));
       const completed = completedByQuestion.get(question.testId) + 1;
       completedByQuestion.set(question.testId, completed);
       if (completed === settings.trialsPerQuestion) { dashboard.completedQuestions += 1; dashboard.freshQuestions += 1; }
       return output;
-    });
+    }, { stop: () => ctx.aborted });
+    collectFailures(ctx, settled, units.map(({ question, trial }) => ({ stage: 'question', entityId: `${question.testId}:${trial}:closedBook`, label: `${questionLabel(question)} · trial ${trial + 1} ${conditionLabel('closedBook')}` })));
+    try { assertNoFailures(ctx, settled, 'question trials'); }
+    catch (error) {
+      progress?.({ type: 'error', workflow: 'baseline', message: error.message, progress: evaluationProgress(dashboard) });
+      throw error;
+    }
+    const results = settled.map((result) => result.value);
     const answers = results.map((result) => result.answer);
     const judgments = results.map((result) => result.judgment);
     assertBaselineCoverage({ answers, judgments }, dataset.questions, settings.trialsPerQuestion);
@@ -344,10 +353,59 @@ function average(values) {
 // Runs one journaled step: reuses a completed result, waits for a live owner, and records failures with details.
 async function runStep(ctx, { stage, entityId, label, inputs, run }) {
   const job = ctx.journal.ensureJob({ operationId: ctx.operationId, stage, entityId, inputs, label });
-  return ctx.journal.executeJob(job, async (info) => {
-    try { return await run(info); }
-    catch (error) { if (error instanceof Error && error.details === undefined) error.details = { stage, entityId, label }; throw error; }
-  }, { onWait: ({ ownerPid }) => emit(ctx, { current: `Waiting for process ${ownerPid} to finish ${label}` }) });
+  try {
+    const result = await ctx.journal.executeJob(job, async (info) => {
+      try { return await run(info); }
+      catch (error) { if (error instanceof Error && error.details === undefined) error.details = { stage, entityId, label }; throw error; }
+    }, { onWait: ({ ownerPid }) => emit(ctx, { current: `Waiting for process ${ownerPid} to finish ${label}` }) });
+    if (!result.reused) ctx.freshJobs += 1;
+    return result;
+  } catch (error) {
+    recordFailure(ctx, error, { stage, entityId, label });
+    throw error;
+  }
+}
+
+// A failed job never stops the others; the operation finishes what it can and then reports every failure at once.
+// Only when Copilot calls keep failing before any job has finished is the runner treated as unavailable and new work stopped.
+function failureTracking(concurrency) {
+  return { failures: [], recordedErrors: new WeakSet(), freshJobs: 0, runnerFailures: 0, abortAfter: Math.max(3, concurrency), aborted: false };
+}
+
+function recordFailure(ctx, error, { stage, entityId, label }) {
+  const isObject = error !== null && (typeof error === 'object' || typeof error === 'function');
+  if (isObject && ctx.recordedErrors.has(error)) return;
+  if (isObject) ctx.recordedErrors.add(error);
+  const message = error instanceof Error ? error.message : String(error);
+  ctx.failures.push({ stage, entityId, label, code: error?.code ?? 'ERROR', message });
+  if (error instanceof CopilotSdkRunError) {
+    ctx.runnerFailures += 1;
+    if (ctx.runnerFailures >= ctx.abortAfter && ctx.freshJobs === 0) ctx.aborted = true;
+  }
+  ctx.progress?.({ type: 'error', workflow: ctx.workflow, message: `Job failed: ${label}: ${message}`, progress: evaluationProgress(ctx.dashboard), metrics: dashboardMetrics(ctx.dashboard) });
+}
+
+function collectFailures(ctx, settled, identities) {
+  settled.forEach((result, index) => { if (result.status === 'rejected') recordFailure(ctx, result.reason, identities[index]); });
+}
+
+function assertNoFailures(ctx, settled, unit) {
+  const skipped = settled.filter((result) => result.status === 'skipped').length;
+  if (!ctx.failures.length && !skipped) return;
+  const done = settled.filter((result) => result.status === 'fulfilled').length;
+  const lines = ctx.failures.slice(0, 10).map((failure, index) => `  ${index + 1}. ${failure.label}\n     ${failure.message}`);
+  if (ctx.failures.length > lines.length) lines.push(`  … and ${ctx.failures.length - lines.length} more`);
+  const headline = ctx.aborted
+    ? `Stopped early: ${formatCount(ctx.failures.length, 'Copilot call')} failed before any job finished (${skipped} of ${settled.length} ${unit} not started). Check authentication and connectivity.`
+    : `${formatCount(ctx.failures.length, 'job')} failed; ${done} of ${settled.length} ${unit} finished and are saved for reuse.`;
+  throw new EvaluationError(`${headline}\n${lines.join('\n')}`, {
+    code: ctx.aborted ? 'RUNNER_UNAVAILABLE' : 'JOBS_FAILED',
+    exitCode: ctx.aborted ? EXIT_CODES.failure : EXIT_CODES.incomplete,
+    remedy: ctx.aborted
+      ? 'Fix the Copilot connection, then re-run the same command; nothing completed is lost.'
+      : 'Re-run the same command: completed jobs are reused and only the failed ones run again. If Copilot calls keep timing out, raise --timeout-retries or lower --concurrency.',
+    details: { operationId: ctx.operationId, total: settled.length, done, failed: ctx.failures.length, skipped, failures: ctx.failures },
+  });
 }
 
 async function runConditionPipeline(ctx, { question, trial, condition, prompt, source, quotes = [] }) {

@@ -279,6 +279,16 @@ is 10; set `--concurrency <count>` to any positive integer. Answers and judgment
 are separate recovery checkpoints, so interruption after answering does not
 require generating that answer again.
 
+**One failed job never stops an evaluation.** When a call still fails after its
+retries (for example a Copilot session that keeps hanging until the timeout),
+`eval baseline` and `eval run` mark that job failed, report it immediately, and keep
+running every other question, trial, judgment, diagnosis and probe. The run then
+ends with exit code 3 (`JOBS_FAILED`) listing the failed jobs, and nothing partial
+is published. Re-run the same command to retry only the failed jobs; everything
+else is reused. If Copilot calls fail before any job has finished (at least the
+concurrency, and no fewer than 3), the run stops admitting new work and exits with
+code 1 (`RUNNER_UNAVAILABLE`), since the connection itself is likely broken.
+
 **Resume.** Matching operations reuse completed work by default (`--resume`).
 Validated jobs are stored in `<work-dir>/operations.sqlite` using SQLite WAL and
 retained after completion. Only settings that change results identify a build:
