@@ -10,7 +10,7 @@ import {
 } from './dataset-core.js';
 import { readJson, readJsonl } from './files.js';
 import { stableStringify } from './json.js';
-import { operationId, OperationJournal } from './journal.js';
+import { heartbeatWarning, operationId, OperationJournal } from './journal.js';
 import { ORACLE_PROMPT_VERSION } from './prompts.js';
 
 export * from './dataset-core.js';
@@ -52,7 +52,7 @@ export async function recalibrateDataset({ datasetPath, outputRoot = 'datasets',
     journal = await OperationJournal.open(journalPath);
     activeOperationId = settings.resume ? journal.findResumableOperation('recalibration', operationInputs)?.operationId ?? baseOperationId : `${baseOperationId}_${randomUUID().slice(0, 8)}`;
     journal.startOperation({ operationId: activeOperationId, kind: 'recalibration', inputs: operationInputs, config: { concurrency: settings.concurrency, timeoutRetries: settings.timeoutRetries, fresh: !settings.resume } });
-    journal.acquireOperationLock(activeOperationId);
+    journal.acquireOperationLock(activeOperationId, { onHeartbeatError: heartbeatWarning(progress, 'recalibration') });
     progress?.({ type: 'operation', workflow: 'recalibration', message: `Recalibration operation ${activeOperationId}; concurrency ${settings.concurrency}; journal ${journalPath}`, details: { operationId: activeOperationId, concurrency: settings.concurrency, journalPath } });
     const evidenceById = new Map(evidence.map((item) => [item.evidenceId, item]));
     const documentById = new Map(documents.map((item) => [item.documentId, item.content]));

@@ -329,6 +329,8 @@ running jobs by human-readable name, stale lease counts, throughput, an ETA, and
 `remedies`. `operation wait` returns when the operation completes, the first job
 fails, the run stops, or after `--timeout` seconds (default 120) with
 `event: "timeout"`, so a caller polls once per event instead of sleeping blindly.
+Without `--operation-id` it follows the running operation, or else the most recently
+active one; `--detach` prints a `waitCommand` that names the operation explicitly.
 
 All commands support `--progress auto|human|agent|json|quiet`. Auto selects an
 in-place display on a TTY and bounded agent snapshots otherwise. Human mode shows

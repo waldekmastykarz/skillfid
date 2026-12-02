@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { rm } from 'node:fs/promises';
+import os from 'node:os';
 import { test } from 'node:test';
 
 import { interruptionMessage, resumeCommand } from '../src/cli.js';
 import { operationId, OperationJournal } from '../src/journal.js';
+import { waitForOperation } from '../src/operations.js';
 import packageJson from '../package.json' with { type: 'json' };
 
 test('help is self-contained for agent callers', () => {
@@ -211,5 +213,73 @@ test('operation wait returns completed immediately for a finished operation', as
     const result = spawnSync(process.execPath, ['src/cli.js', '--quiet', '--json', 'operation', 'wait', '--work-dir', workDir, '--operation-id', id], { encoding: 'utf8' });
     assert.equal(result.status, 0);
     assert.equal(JSON.parse(result.stdout).event, 'completed');
+  } finally { await rm(workDir, { recursive: true, force: true }); }
+});
+test('operation wait reports the newly completed operation, not an older abandoned one', async () => {
+  const workDir = '.work/js-tests/cli-wait-stale';
+  let now = 1_000;
+  const journal = await OperationJournal.open(`${workDir}/operations.sqlite`, { clock: () => now });
+  const stale = operationId('dataset', { corpus: 'a' });
+  journal.startOperation({ operationId: stale, kind: 'dataset', inputs: { corpus: 'a' } });
+  const job = journal.ensureJob({ operationId: stale, stage: 'section', entityId: 'one', inputs: {} });
+  journal.claimJob(job.jobId, 'worker');
+  journal.failJob(job.jobId, 'worker', new Error('did not converge'));
+  now = Date.now();
+  const fresh = operationId('dataset', { corpus: 'b' });
+  journal.startOperation({ operationId: fresh, kind: 'dataset', inputs: { corpus: 'b' } });
+  journal.completeOperation(fresh, 'datasets/b');
+  journal.workers.clear();
+  journal.close();
+  try {
+    const result = spawnSync(process.execPath, ['src/cli.js', '--quiet', '--json', 'operation', 'wait', '--work-dir', workDir], { encoding: 'utf8' });
+    assert.equal(result.status, 0);
+    const output = JSON.parse(result.stdout);
+    assert.equal(output.event, 'completed');
+    assert.equal(output.operation.operationId, fresh);
+  } finally { await rm(workDir, { recursive: true, force: true }); }
+});
+
+test('operation wait keeps following the operation it picked first', async () => {
+  const workDir = '.work/js-tests/cli-wait-pinned';
+  const journal = await OperationJournal.open(`${workDir}/operations.sqlite`);
+  const other = operationId('dataset', { corpus: 'a' });
+  journal.startOperation({ operationId: other, kind: 'dataset', inputs: { corpus: 'a' } });
+  journal.database.prepare('UPDATE operations SET updated_at = 0, created_at = 0 WHERE operation_id = ?').run(other);
+  const current = operationId('dataset', { corpus: 'b' });
+  journal.startOperation({ operationId: current, kind: 'dataset', inputs: { corpus: 'b' } });
+  journal.acquireOperationLock(current);
+  try {
+    const result = await waitForOperation({
+      workDir, timeoutSeconds: 60, pollSeconds: 0.001,
+      sleep: async () => {
+        journal.completeOperation(current, 'datasets/b');
+        // Another operation becomes the most recently active one meanwhile.
+        journal.database.prepare('UPDATE operations SET updated_at = ? WHERE operation_id = ?').run(Date.now() + 60_000, other);
+      },
+    });
+    assert.equal(result.event, 'completed');
+    assert.equal(result.operation.operationId, current);
+  } finally {
+    journal.close();
+    await rm(workDir, { recursive: true, force: true });
+  }
+});
+
+test('a live owner with a late heartbeat is reported as running, not interrupted', async () => {
+  const workDir = '.work/js-tests/cli-wait-late-heartbeat';
+  const journal = await OperationJournal.open(`${workDir}/operations.sqlite`);
+  const id = operationId('evaluation', { late: true });
+  journal.startOperation({ operationId: id, kind: 'evaluation', inputs: { late: true } });
+  journal.ensureJob({ operationId: id, stage: 'condition', entityId: 'one', inputs: {} });
+  journal.database.prepare('UPDATE operations SET lock_pid = ?, lock_host = ?, lock_heartbeat_at = ? WHERE operation_id = ?').run(process.pid, os.hostname(), Date.now() - 5 * 60_000, id);
+  journal.close();
+  try {
+    const status = JSON.parse(spawnSync(process.execPath, ['src/cli.js', '--quiet', '--json', 'operation', 'status', '--work-dir', workDir], { encoding: 'utf8' }).stdout).operations[0];
+    assert.equal(status.health, 'running');
+    assert.ok(status.lock.heartbeatAgeMs >= 5 * 60_000);
+    assert.ok(status.remedies.some((remedy) => /has not updated its heartbeat/.test(remedy)));
+    const waited = spawnSync(process.execPath, ['src/cli.js', '--quiet', '--json', 'operation', 'wait', '--work-dir', workDir, '--timeout', '0.1', '--poll', '0.05'], { encoding: 'utf8' });
+    assert.equal(waited.status, 0);
+    assert.equal(JSON.parse(waited.stdout).event, 'timeout');
   } finally { await rm(workDir, { recursive: true, force: true }); }
 });
