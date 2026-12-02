@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.3.0](https://github.com/waldekmastykarz/knowledge-eval/compare/v0.2.12...v0.3.0) (2026-12-02)
+
+### Features
+
+- A job that exhausts its timeout retries no longer stops the evaluation. It is marked failed, the other jobs keep running, and the run ends with `JOBS_FAILED` (exit code 3) listing every failed job. Re-running retries only the failed jobs
+- If Copilot fails before any job finishes, the run stops early with `RUNNER_UNAVAILABLE` instead of failing every job
+- `operation status` and `operation wait` report the lock heartbeat age (`lock.heartbeatAgeMs`) and suggest a remedy when the heartbeat is stale
+
+### Bug fixes
+
+- `operation wait` no longer reports `interrupted` for completed or still-running operations. It follows the running operation, or else the most recently active one, and `--detach` prints a wait command that names the operation explicitly
+- A late heartbeat no longer marks a live run as interrupted or lets a second run take it over
+- Heartbeat write failures are reported as progress warnings
+
 ## [0.2.12](https://github.com/waldekmastykarz/knowledge-eval/compare/v0.2.11...v0.2.12) (2026-11-20)
 
 ### Maintenance
