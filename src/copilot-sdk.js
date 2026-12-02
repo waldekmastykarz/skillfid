@@ -25,11 +25,11 @@ export class CopilotSdkRunner {
 
   async run(workspace, prompt) {
     const startedAt = performance.now();
-    const client = await this.#client();
+    const client = await asRunError(this.#client());
     const skillDirectories = await projectSkillDirectories(workspace);
     const invocation = explicitSkillInvocation(prompt, skillDirectories);
     for (let attempt = 0; attempt <= this.config.maxTimeoutRetries; attempt += 1) {
-      const session = await client.createSession({
+      const session = await asRunError(client.createSession({
         tools: { availableTools: ['builtin:*'], excludedTools: ['shell', 'write', 'url'] },
         enableConfigDiscovery: false,
         state: { enableCrossSessionStore: false, memory: { enabled: false } },
@@ -45,7 +45,7 @@ export class CopilotSdkRunner {
             definitions: [{ name: 'skillfid-explicit', prompt: 'Answer the user directly and follow the preloaded skill instructions.', skills: [invocation.name], tools: null }],
           },
         } : {}),
-      });
+      }));
       const collector = new TraceCollector({ workspace, skillsAvailable: skillDirectories.length > 0, preloadedSkill: invocation ? { name: invocation.name, path: path.join(invocation.directory, 'SKILL.md') } : undefined });
       const unsubscribe = session.on?.((event) => { try { collector.handle(event); } catch { /* tracing must never fail an answer */ } });
       try {
@@ -116,6 +116,12 @@ export class CopilotSdkRunner {
     await client.start();
     return client;
   }
+}
+
+// Copilot startup and session failures are runner failures; local filesystem errors are not.
+async function asRunError(promise) {
+  try { return await promise; }
+  catch (error) { throw error instanceof CopilotSdkRunError ? error : new CopilotSdkRunError(error instanceof Error ? error.message : String(error), { cause: error }); }
 }
 
 async function projectSkillDirectories(workspace) {

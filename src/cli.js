@@ -231,7 +231,7 @@ export async function main(argv = process.argv.slice(2)) {
     hub.finish('completed');
     return result;
   } catch (error) {
-    hub.finish(error.exitCode === EXIT_CODES.locked ? 'locked' : 'failed', error.message);
+    hub.finish(error.exitCode === EXIT_CODES.locked ? 'locked' : error.exitCode === EXIT_CODES.incomplete ? 'incomplete' : 'failed', error.message);
     throw error;
   } finally {
     hub.close();
